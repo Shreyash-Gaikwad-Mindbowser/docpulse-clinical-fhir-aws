@@ -1,0 +1,7 @@
+Patient: Priya Nair
+Phone: 555-019-2834
+Email: priya.nair.demo@example.com
+Subjective: 48-year-old female here for routine hypertension follow-up. Reports home BP averaging 128/82.
+Objective: BP 126/80, HR 72, no peripheral edema.
+Assessment: Essential hypertension, well controlled on current regimen.
+Plan: Continue amlodipine 5mg daily, maintain low-sodium diet, recheck BMP and lipid panel in 6 months.

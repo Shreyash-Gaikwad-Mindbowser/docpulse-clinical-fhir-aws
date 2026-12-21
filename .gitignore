@@ -1,0 +1,9 @@
+.aws-sam/
+node_modules/
+.env
+*.pem
+*.log
+.DS_Store
+samconfig.toml
+packaged.yaml
+frontend/config.js

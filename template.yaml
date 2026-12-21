@@ -1,0 +1,703 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  DocPulse (DVA-C03 Full PoC - us-east-1): Clinical Notes -> KMS S3 Presigned Upload ->
+  SQS + DLQ -> Amazon Bedrock + Guardrails (PII Redaction) -> AWS Secrets Manager ->
+  Medplum FHIR DocumentReference -> DynamoDB (GSI + TTL + Streams) -> SNS + X-Ray + Alarms
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Optional email address for SNS notifications and CloudWatch Alarms (leave blank to skip subscription)
+  BedrockModelId:
+    Type: String
+    Default: us.amazon.nova-lite-v1:0
+    Description: Amazon Bedrock model or inference profile ID in us-east-1
+  EnableCloudFront:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+    Description: Serve frontend over CloudFront HTTPS with OAC (set true after AWS account verification clears CloudFront)
+  AllowedOrigin:
+    Type: String
+    Default: ''
+    Description: Optional CORS origin override (defaults to the S3 website URL; set to CloudFront URL when EnableCloudFront=true)
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
+  UseCloudFront: !Equals [!Ref EnableCloudFront, 'true']
+  UseS3Website: !Equals [!Ref EnableCloudFront, 'false']
+  HasCustomOrigin: !Not [!Equals [!Ref AllowedOrigin, '']]
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures:
+      - arm64
+    Timeout: 30
+    MemorySize: 256
+    Tracing: Active
+    LoggingConfig:
+      LogFormat: JSON
+    Environment:
+      Variables:
+        ALLOWED_ORIGIN: !If
+          - HasCustomOrigin
+          - !Ref AllowedOrigin
+          - !Sub http://${FrontendBucket}.s3-website-${AWS::Region}.amazonaws.com
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Domain 2 (Security): Rotating Customer-Managed KMS Key
+  # ---------------------------------------------------------------------------
+  DocVaultKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: KMS key for DocPulse S3, DynamoDB, SQS, and Secrets Manager
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnableAccountRootPermissions
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:aws:iam::${AWS::AccountId}:root
+            Action: kms:*
+            Resource: '*'
+          - Sid: AllowS3ServiceToUseKeyForSQS
+            Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action:
+              - kms:GenerateDataKey*
+              - kms:Decrypt
+            Resource: '*'
+
+  # ---------------------------------------------------------------------------
+  # Domain 2 (Security): AWS Secrets Manager for Medplum OAuth2 Credentials
+  # ---------------------------------------------------------------------------
+  MedplumApiSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${AWS::StackName}/medplum-credentials
+      Description: Medplum OAuth2 ClientApplication credentials for FHIR DocumentReference sync
+      KmsKeyId: !Ref DocVaultKey
+      SecretString: '{"clientId":"REPLACE_ME","clientSecret":"REPLACE_ME","baseUrl":"https://api.medplum.com"}'
+
+  # ---------------------------------------------------------------------------
+  # Domain 2 (New DVA-C03 Task 2.3): Amazon Bedrock Guardrail (PII + Prompt Attack)
+  # ---------------------------------------------------------------------------
+  ClinicalNoteGuardrail:
+    Type: AWS::Bedrock::Guardrail
+    Properties:
+      Name: !Sub ${AWS::StackName}-clinical-pii-guardrail
+      Description: Redacts PII/PHI in synthetic clinical notes and blocks prompt injection attacks
+      BlockedInputMessaging: Input blocked by clinical AI safety guardrail.
+      BlockedOutputsMessaging: Output blocked by clinical AI safety guardrail.
+      SensitiveInformationPolicyConfig:
+        PiiEntitiesConfig:
+          - Type: NAME
+            Action: ANONYMIZE
+          - Type: EMAIL
+            Action: ANONYMIZE
+          - Type: PHONE
+            Action: ANONYMIZE
+          - Type: ADDRESS
+            Action: ANONYMIZE
+      ContentPolicyConfig:
+        FiltersConfig:
+          - Type: PROMPT_ATTACK
+            InputStrength: HIGH
+            OutputStrength: NONE
+
+  # ---------------------------------------------------------------------------
+  # Domain 1 (Development): SQS Queue + Dead-Letter Queue (DLQ)
+  # ---------------------------------------------------------------------------
+  ProcessingDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${AWS::StackName}-processing-dlq
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId: !Ref DocVaultKey
+
+  ProcessingQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${AWS::StackName}-processing-queue
+      VisibilityTimeout: 180
+      KmsMasterKeyId: !Ref DocVaultKey
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ProcessingDLQ.Arn
+        maxReceiveCount: 3
+
+  # Explicit bucket ARN string avoids CloudFormation circular dependency with DocVaultBucket
+  ProcessingQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref ProcessingQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowS3BucketToSendNotifications
+            Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt ProcessingQueue.Arn
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub arn:aws:s3:::docpulse-vault-${AWS::AccountId}-${AWS::Region}
+
+  # ---------------------------------------------------------------------------
+  # Domain 1 & 2: Private S3 Clinical Note Vault (SSE-KMS + Event -> SQS)
+  # ---------------------------------------------------------------------------
+  DocVaultBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: ProcessingQueuePolicy
+    Properties:
+      BucketName: !Sub docpulse-vault-${AWS::AccountId}-${AWS::Region}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - BucketKeyEnabled: true
+            ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt DocVaultKey.Arn
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [PUT, GET]
+            AllowedOrigins:
+              - !If
+                - HasCustomOrigin
+                - !Ref AllowedOrigin
+                - !Sub http://${FrontendBucket}.s3-website-${AWS::Region}.amazonaws.com
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: AutoExpireRawClinicalNotes
+            Status: Enabled
+            ExpirationInDays: 7
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: uploads/
+            Queue: !GetAtt ProcessingQueue.Arn
+
+  # ---------------------------------------------------------------------------
+  # Domain 2 (Security): Cognito User Pool + Web Client
+  # ---------------------------------------------------------------------------
+  DocPulseUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub ${AWS::StackName}-users
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          RequireUppercase: false
+
+  DocPulseUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub ${AWS::StackName}-web-client
+      UserPoolId: !Ref DocPulseUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_SRP_AUTH
+
+  # ---------------------------------------------------------------------------
+  # Domain 1 (Development): DynamoDB Table (GSI + TTL + Streams + KMS)
+  # ---------------------------------------------------------------------------
+  DocumentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: docId
+          AttributeType: S
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: docId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: UserDocsIndex
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref DocVaultKey
+
+  # ---------------------------------------------------------------------------
+  # Domain 1 (Development): SNS Topic for Completion & Alarm Alerts
+  # ---------------------------------------------------------------------------
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${AWS::StackName}-alerts
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # ---------------------------------------------------------------------------
+  # Domain 1 & 2: API Gateway REST API + Cognito Authorizer + Throttling + X-Ray
+  # ---------------------------------------------------------------------------
+  DocPulseApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+      TracingEnabled: true
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          ThrottlingBurstLimit: 20
+          ThrottlingRateLimit: 10
+      Cors:
+        AllowMethods: "'GET,POST,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization'"
+        AllowOrigin: !If
+          - HasCustomOrigin
+          - !Sub "'${AllowedOrigin}'"
+          - !Sub "'http://${FrontendBucket}.s3-website-${AWS::Region}.amazonaws.com'"
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        AddDefaultAuthorizerToCorsPreflight: false
+        Authorizers:
+          CognitoAuthorizer:
+            UserPoolArn: !GetAtt DocPulseUserPool.Arn
+      GatewayResponses:
+        DEFAULT_4XX:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: !If
+                - HasCustomOrigin
+                - !Sub "'${AllowedOrigin}'"
+                - !Sub "'http://${FrontendBucket}.s3-website-${AWS::Region}.amazonaws.com'"
+        DEFAULT_5XX:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: !If
+                - HasCustomOrigin
+                - !Sub "'${AllowedOrigin}'"
+                - !Sub "'http://${FrontendBucket}.s3-website-${AWS::Region}.amazonaws.com'"
+
+  # ---------------------------------------------------------------------------
+  # Lambda 1 (Write-only): Conditional PutItem + KMS Presigned PUT URL
+  # ---------------------------------------------------------------------------
+  CreateUploadUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: upload-url/index.handler
+      Environment:
+        Variables:
+          BUCKET_NAME: !Ref DocVaultBucket
+          TABLE_NAME: !Ref DocumentsTable
+          KMS_KEY_ID: !Ref DocVaultKey
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub arn:aws:s3:::docpulse-vault-${AWS::AccountId}-${AWS::Region}/uploads/*
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt DocumentsTable.Arn
+            - Effect: Allow
+              Action:
+                - kms:GenerateDataKey
+                - kms:Encrypt
+                - kms:Decrypt
+              Resource: !GetAtt DocVaultKey.Arn
+      Events:
+        CreateUploadUrl:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DocPulseApi
+            Path: /upload-url
+            Method: post
+
+  # ---------------------------------------------------------------------------
+  # Lambda 2 (Read-only): Query DynamoDB GSI for Signed-In User's Notes
+  # ---------------------------------------------------------------------------
+  ListDocsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: list-docs/index.handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref DocumentsTable
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !GetAtt DocumentsTable.Arn
+                - !Sub ${DocumentsTable.Arn}/index/UserDocsIndex
+            - Effect: Allow
+              Action:
+                - kms:Decrypt
+              Resource: !GetAtt DocVaultKey.Arn
+      Events:
+        ListDocs:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DocPulseApi
+            Path: /docs
+            Method: get
+
+  # ---------------------------------------------------------------------------
+  # Lambda 3 (Async Worker): S3 -> Pre-AI Guardrail Scrub -> Bedrock -> Draft
+  # ---------------------------------------------------------------------------
+  ProcessNoteFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: process-note/index.handler
+      Timeout: 60
+      MemorySize: 512
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref DocumentsTable
+          GUARDRAIL_ID: !GetAtt ClinicalNoteGuardrail.GuardrailId
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub arn:aws:s3:::docpulse-vault-${AWS::AccountId}-${AWS::Region}/uploads/*
+            - Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt DocumentsTable.Arn
+            - Effect: Allow
+              Action:
+                - kms:Decrypt
+                - kms:GenerateDataKey
+              Resource: !GetAtt DocVaultKey.Arn
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:ApplyGuardrail
+              Resource: '*'
+      Events:
+        SqsTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ProcessingQueue.Arn
+            BatchSize: 1
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  # ---------------------------------------------------------------------------
+  # Lambda 4 (Stream Fan-Out): DynamoDB Streams -> SNS Alert on FHIR Sign-Off
+  # ---------------------------------------------------------------------------
+  NotifyStreamFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: notify-stream/index.handler
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref NotificationTopic
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref NotificationTopic
+            - Effect: Allow
+              Action:
+                - kms:Decrypt
+              Resource: !GetAtt DocVaultKey.Arn
+      Events:
+        DdbStream:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt DocumentsTable.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 5
+
+  # ---------------------------------------------------------------------------
+  # Lambda 5 (EHR Patients): Search & Create Medplum FHIR Patient Records
+  # ---------------------------------------------------------------------------
+  PatientsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: patients/index.handler
+      Environment:
+        Variables:
+          SECRET_ARN: !Ref MedplumApiSecret
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource: !Ref MedplumApiSecret
+            - Effect: Allow
+              Action:
+                - kms:Decrypt
+              Resource: !GetAtt DocVaultKey.Arn
+      Events:
+        ListPatients:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DocPulseApi
+            Path: /patients
+            Method: get
+        CreatePatient:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DocPulseApi
+            Path: /patients
+            Method: post
+
+  # ---------------------------------------------------------------------------
+  # Lambda 6 (Clinician Sign-Off): Guardrail Re-Check -> Final Medplum FHIR Sync
+  # ---------------------------------------------------------------------------
+  FinalizeDocFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: finalize-doc/index.handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref DocumentsTable
+          SECRET_ARN: !Ref MedplumApiSecret
+          GUARDRAIL_ID: !GetAtt ClinicalNoteGuardrail.GuardrailId
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt DocumentsTable.Arn
+            - Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource: !Ref MedplumApiSecret
+            - Effect: Allow
+              Action:
+                - kms:Decrypt
+                - kms:GenerateDataKey
+              Resource: !GetAtt DocVaultKey.Arn
+            - Effect: Allow
+              Action:
+                - bedrock:ApplyGuardrail
+              Resource: !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/${ClinicalNoteGuardrail.GuardrailId}
+      Events:
+        FinalizeDoc:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DocPulseApi
+            Path: /docs/{docId}/finalize
+            Method: post
+
+  # ---------------------------------------------------------------------------
+  # Domain 4 (Troubleshooting & Optimization): CloudWatch Alarms
+  # ---------------------------------------------------------------------------
+  DLQMessagesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-dlq-messages-visible
+      AlarmDescription: Triggers when failed clinical note jobs land in the SQS Dead-Letter Queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt ProcessingDLQ.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref NotificationTopic
+
+  ProcessorErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-processor-lambda-errors
+      AlarmDescription: Triggers when ProcessNoteFunction logs invocation errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ProcessNoteFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref NotificationTopic
+
+  # ---------------------------------------------------------------------------
+  # Frontend Hosting (S3 Static Website by default; optional CloudFront + OAC)
+  # ---------------------------------------------------------------------------
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      WebsiteConfiguration: !If
+        - UseS3Website
+        - IndexDocument: index.html
+        - !Ref AWS::NoValue
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: !If [UseCloudFront, true, false]
+        RestrictPublicBuckets: !If [UseCloudFront, true, false]
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: UseS3Website
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: PublicReadForWebsite
+            Effect: Allow
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub '${FrontendBucket.Arn}/*'
+
+  FrontendOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Condition: UseCloudFront
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub ${AWS::StackName}-frontend-oac
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  FrontendDistribution:
+    Type: AWS::CloudFront::Distribution
+    Condition: UseCloudFront
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: FrontendS3Origin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt FrontendOAC.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: FrontendS3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+        CacheBehaviors:
+          - PathPattern: /config.js
+            TargetOriginId: FrontendS3Origin
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            CachePolicyId: 4135ea2d-6cf8-4837-94f7-968ce891c238
+
+  FrontendOACBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: UseCloudFront
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontOACRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${FrontendBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${FrontendDistribution}
+
+Outputs:
+  ApiEndpoint:
+    Value: !Sub https://${DocPulseApi}.execute-api.${AWS::Region}.amazonaws.com/prod
+  UserPoolId:
+    Value: !Ref DocPulseUserPool
+  UserPoolClientId:
+    Value: !Ref DocPulseUserPoolClient
+  BucketName:
+    Value: !Ref DocVaultBucket
+  TableName:
+    Value: !Ref DocumentsTable
+  KmsKeyId:
+    Value: !Ref DocVaultKey
+  MedplumSecretArn:
+    Value: !Ref MedplumApiSecret
+  GuardrailId:
+    Value: !GetAtt ClinicalNoteGuardrail.GuardrailId
+  ProcessingQueueUrl:
+    Value: !Ref ProcessingQueue
+  ProcessingDLQUrl:
+    Value: !Ref ProcessingDLQ
+  NotificationTopicArn:
+    Value: !Ref NotificationTopic
+  FrontendBucketName:
+    Value: !Ref FrontendBucket
+  FrontendDistributionId:
+    Condition: UseCloudFront
+    Value: !Ref FrontendDistribution
+  CloudFrontUrl:
+    Condition: UseCloudFront
+    Value: !Sub https://${FrontendDistribution.DomainName}
+  FrontendUrl:
+    Value: !If [HasCustomOrigin, !Ref AllowedOrigin, !GetAtt FrontendBucket.WebsiteURL]

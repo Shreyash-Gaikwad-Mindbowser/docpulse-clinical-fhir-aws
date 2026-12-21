@@ -1,0 +1,8 @@
+Patient: Rahul Sharma
+Phone: 9876543210
+Email: rahul.sharma.test@example.com
+Address: 42 MG Road, Pune 411001
+Subjective: 34-year-old male presents with 5 days of dry cough and mild evening fever (99.8F).
+Objective: SpO2 98% on room air, lungs clear to auscultation bilaterally.
+Assessment: Acute viral upper respiratory tract infection.
+Plan: Rest, warm fluids, acetaminophen 500mg PRN fever. Return if symptoms worsen after 5 days.
