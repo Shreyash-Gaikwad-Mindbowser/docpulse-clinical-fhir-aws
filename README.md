@@ -1,5 +1,15 @@
 # DocPulse — Clinical Notes AI & Medplum FHIR (AWS Serverless)
 
+- **AWS Services Used:**
+  - **S3 + Locked CORS (CloudFront Ready)** (`Live`): `DocVaultBucket` encrypts raw notes with rotating KMS key `DocVaultKey` and expires objects after 7 days; `FrontendBucket` hosts the UI with API Gateway and S3 CORS locked to the deployed frontend origin (with an `EnableCloudFront=true` switch for private S3 OAC + HTTPS).
+  - **API Gateway + 6 Lambdas** (`Live`): Cognito-protected REST API with stage throttling (10 req/s, burst 20), X-Ray active tracing, and 6 scoped Node.js 22 ARM64 handlers (`upload-url`, `list-docs`, `process-note`, `notify-stream`, `patients`, `finalize-doc`).
+  - **Bedrock Guardrails (Pre-AI)** (`Live`): Scrubs PII (`NAME`, `EMAIL`, `PHONE`, `ADDRESS`) and blocks `PROMPT_ATTACK` inputs *before* LLM inference, and re-validates clinician edits during sign-off so raw PII never reaches Medplum.
+  - **Amazon Bedrock (Nova Lite)** (`Verifying`): Summarizes pre-scrubbed notes into Chief Complaint, Assessment, and Plan via `ConverseCommand` (automatically uses `ApplyGuardrail` + SOAP fallback while account quota is pending verification).
+  - **Medplum FHIR (R4)** (`Live`): Lists and creates FHIR `Patient` records via `/patients` using Secrets Manager OAuth2 credentials (`MedplumApiSecret`), and syncs clinician-approved notes as `DocumentReference` (`docStatus: final`) linked to `Patient/<id>`.
+  - **DynamoDB + Streams** (`Live`): Tracks note lifecycle (`PENDING_UPLOAD -> DRAFT_READY -> SYNCED_TO_MEDPLUM`) with conditional writes and 1–7 day TTL, and streams finalized sign-offs to `NotifyStreamFunction` for SNS alerts.
+  - **SQS + Dead-Letter Queue** (`Live`): Decouples S3 uploads from AI drafting with partial batch failure reporting and 3 retries, routing poison messages to `ProcessingDLQ` (14-day retention) and triggering `DLQMessagesAlarm`.
+  - **Cognito + Least-Privilege IAM** (`Live`): Issues JWTs isolating each user's S3 prefix, DynamoDB queries, and ownership checks on finalization, with each Lambda role scoped strictly to its exact table, index, S3 prefix, queue, secret, or guardrail ARN.
+
 Event-driven clinical note pipeline in **`us-east-1`** built with AWS SAM / CloudFormation, Amazon Bedrock Guardrails, Amazon Nova Lite, AWS Secrets Manager, and Medplum HL7 FHIR R4:
 
 - **End-to-End Clinical Workflow:**
