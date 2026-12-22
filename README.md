@@ -1,14 +1,22 @@
 # DocPulse — Clinical Notes AI & Medplum FHIR (AWS Serverless)
 
-- **AWS Services Used:**
-  - **S3 + Locked CORS (CloudFront Ready)** (`Live`): `DocVaultBucket` encrypts raw notes with rotating KMS key `DocVaultKey` and expires objects after 7 days; `FrontendBucket` hosts the UI with API Gateway and S3 CORS locked to the deployed frontend origin (with an `EnableCloudFront=true` switch for private S3 OAC + HTTPS).
-  - **API Gateway + 6 Lambdas** (`Live`): Cognito-protected REST API with stage throttling (10 req/s, burst 20), X-Ray active tracing, and 6 scoped Node.js 22 ARM64 handlers (`upload-url`, `list-docs`, `process-note`, `notify-stream`, `patients`, `finalize-doc`).
-  - **Bedrock Guardrails (Pre-AI)** (`Live`): Scrubs PII (`NAME`, `EMAIL`, `PHONE`, `ADDRESS`) and blocks `PROMPT_ATTACK` inputs *before* LLM inference, and re-validates clinician edits during sign-off so raw PII never reaches Medplum.
-  - **Amazon Bedrock (Nova Lite)** (`Verifying`): Summarizes pre-scrubbed notes into Chief Complaint, Assessment, and Plan via `ConverseCommand` (automatically uses `ApplyGuardrail` + SOAP fallback while account quota is pending verification).
-  - **Medplum FHIR (R4)** (`Live`): Lists and creates FHIR `Patient` records via `/patients` using Secrets Manager OAuth2 credentials (`MedplumApiSecret`), and syncs clinician-approved notes as `DocumentReference` (`docStatus: final`) linked to `Patient/<id>`.
-  - **DynamoDB + Streams** (`Live`): Tracks note lifecycle (`PENDING_UPLOAD -> DRAFT_READY -> SYNCED_TO_MEDPLUM`) with conditional writes and 1–7 day TTL, and streams finalized sign-offs to `NotifyStreamFunction` for SNS alerts.
-  - **SQS + Dead-Letter Queue** (`Live`): Decouples S3 uploads from AI drafting with partial batch failure reporting and 3 retries, routing poison messages to `ProcessingDLQ` (14-day retention) and triggering `DLQMessagesAlarm`.
-  - **Cognito + Least-Privilege IAM** (`Live`): Issues JWTs isolating each user's S3 prefix, DynamoDB queries, and ownership checks on finalization, with each Lambda role scoped strictly to its exact table, index, S3 prefix, queue, secret, or guardrail ARN.
+## Services Used
+
+- **Amazon API Gateway (REST API):** Handles API requests, HTTPS endpoints, CORS, throttling, and JWT authorization.
+- **AWS Lambda:** Runs serverless backend logic for presigned uploads, note listing, AI note drafting, Medplum patient management, clinician sign-off, and stream alerts.
+- **Amazon Bedrock & Guardrails:** Redacts PII and blocks prompt-injection attacks before inference and during sign-off, and generates clinical note summaries.
+- **Amazon DynamoDB & Streams:** Stores note metadata, lifecycle status, user indexes, and TTL expiration, and streams sign-off events to trigger notifications.
+- **Amazon Cognito:** Manages clinician registration, email verification, authentication, and JWT generation.
+- **AWS IAM:** Controls permissions and provides least-privilege access to AWS resources.
+- **Amazon S3:** Stores raw clinical notes in a private encrypted vault and hosts the frontend as a static website.
+- **AWS KMS:** Encrypts clinical notes in S3, DynamoDB records, SQS queues, and Secrets Manager secrets.
+- **AWS Secrets Manager:** Securely stores Medplum OAuth2 credentials for FHIR Patient and DocumentReference syncing.
+- **Amazon SQS:** Queues S3 upload events asynchronously to decouple note uploads from AI processing.
+- **Amazon SQS Dead-Letter Queue (DLQ):** Stores clinical note processing messages that repeatedly fail.
+- **Amazon SNS:** Sends notifications on finalized FHIR syncs and CloudWatch alarm triggers.
+- **Amazon CloudWatch Logs & Alarms:** Collects structured logs and monitors Lambda errors and DLQ messages.
+- **AWS X-Ray:** Provides distributed tracing to track requests across API Gateway and Lambda.
+- **AWS SAM & CloudFormation:** Defines and deploys the serverless infrastructure through Infrastructure as Code (IaC).
 
 Event-driven clinical note pipeline in **`us-east-1`** built with AWS SAM / CloudFormation, Amazon Bedrock Guardrails, Amazon Nova Lite, AWS Secrets Manager, and Medplum HL7 FHIR R4:
 
